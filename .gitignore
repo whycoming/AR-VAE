@@ -1,0 +1,79 @@
+# ---- Python -----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ---- Test / coverage --------------------------------------------------------
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+coverage.xml
+*.cover
+
+# ---- Virtual environments ---------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# ---- IDE / editor -----------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ---- Claude Code local state (never push) ----------------------------------
+.claude/
+
+# ---- AR-VAE runtime artefacts (large / user-specific) ----------------------
+# Training / eval outputs
+outputs/
+runs/
+logs/
+*.log
+
+# Checkpoints and weights
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+
+# TensorBoard event files
+events.out.tfevents.*
+
+# Datasets — must never be committed
+data/
+datasets/
+*.tar
+*.tar.gz
+*.zip
+ImageNet*/
+imagenet*/
+
+# Generated eval plots
+*.png
+*.jpg
+*.jpeg
+*.pdf
+
+# HuggingFace / torch hub caches
+.cache/
+hf_cache/
+torch_cache/

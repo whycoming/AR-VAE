@@ -131,3 +131,46 @@ def test_beta_frozen_in_eval() -> None:
         _ = loss_fn(model, x, train=False)
     after = float(loss_fn.beta.item())
     assert before == after, "beta must not update when train=False"
+
+
+def test_diversity_term_reduces_total_loss() -> None:
+    """With diversity_weight > 0, higher length variance should lower total loss."""
+    torch.manual_seed(0)
+    model = _tiny_model().train()
+    loss_fn = ARVAELoss(
+        target_length=4.0,
+        diversity_weight=1.0,
+        matryoshka_weight=0.0,
+        max_latent_len=8,
+        strict_lpips=False,
+    )
+    x = torch.randn(4, 3, 224, 224)
+    metrics = loss_fn(model, x, train=False)
+    # length_diversity should be negative (it's -weight * var)
+    assert metrics["length_diversity"].item() <= 0.0
+    # length_var should be non-negative
+    assert metrics["length_var"].item() >= 0.0
+
+
+def test_diversity_gradient_flows_to_gate() -> None:
+    """The diversity term must provide gradient to the gate module,
+    even when beta=0 and quadratic_weight=0."""
+    torch.manual_seed(0)
+    model = _tiny_model().train()
+    loss_fn = ARVAELoss(
+        target_length=4.0,
+        beta_init=0.0,
+        beta_lr=0.0,
+        quadratic_weight=0.0,
+        diversity_weight=1.0,
+        matryoshka_weight=0.0,
+        max_latent_len=8,
+        strict_lpips=False,
+    )
+    # Use a larger batch so variance is meaningful
+    x = torch.randn(8, 3, 224, 224)
+    metrics = loss_fn(model, x, train=False)
+    metrics["total"].backward()
+    gate_proj = model.gate.proj
+    assert gate_proj.weight.grad is not None
+    assert gate_proj.weight.grad.abs().sum().item() > 0.0

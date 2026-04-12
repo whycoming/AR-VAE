@@ -18,12 +18,18 @@ class ARVAELoss(nn.Module):
         + matryoshka_weight * [L1_k + lpips_weight * LPIPS_k]
         + beta * (avg_length - target_length)
         + (quadratic_weight / 2) * (avg_length - target_length)^2
+        - diversity_weight * Var(effective_length)
 
     The quadratic penalty (ρ/2 term) provides gradient signal from step 1
     regardless of beta, solving the cold-start problem where beta stays at 0
     when avg_length <= target_length.  Beta is still updated via projected
     dual ascent for asymptotic exactness (standard Augmented Lagrangian /
     Method of Multipliers).
+
+    The diversity term (-λ_div · Var) encourages different images to use
+    different effective lengths. Without it, the batch-mean length penalty
+    applies identical gradient to every sample, causing all images to
+    converge to the same length regardless of complexity (gate_std → 0).
 
     beta update rule (train only):
 
@@ -40,6 +46,7 @@ class ARVAELoss(nn.Module):
         matryoshka_weight: float = 0.5,
         max_latent_len: int = 32,
         quadratic_weight: float = 0.1,
+        diversity_weight: float = 0.0,
         perceptual: PerceptualLoss | None = None,
         lpips_net: str = "vgg",
         strict_lpips: bool = True,
@@ -52,6 +59,7 @@ class ARVAELoss(nn.Module):
         self.matryoshka_weight = float(matryoshka_weight)
         self.max_latent_len = int(max_latent_len)
         self.quadratic_weight = float(quadratic_weight)
+        self.diversity_weight = float(diversity_weight)
 
         if perceptual is None and self.lpips_weight > 0.0:
             perceptual = PerceptualLoss(net=lpips_net, strict=strict_lpips)
@@ -75,11 +83,14 @@ class ARVAELoss(nn.Module):
         recon_main = l1 + self.lpips_weight * lpips_main
 
         # ------ matryoshka auxiliary (random prefix) -------------------------
-        # k ~ Uniform{1, ..., max_latent_len - 1}. We deliberately exclude
-        # k == max_latent_len because in that case the truncation is a no-op
-        # and the matryoshka step duplicates recon_main, wasting one decoder
-        # forward per ~max_latent_len steps for zero learning signal.
-        k = int(torch.randint(1, self.max_latent_len, (1,)).item())
+        # Sample k near the effective length range so every step gives useful
+        # signal.  With target_length=3.5 and the old Uniform{1..31} sampling,
+        # ~87% of k values fell above the gate-active zone and produced a
+        # near-duplicate of recon_main (wasted decoder forward, zero learning
+        # signal for information priority).  Capping at 2*target concentrates
+        # every sample in the meaningful region.
+        k_max = max(2, min(int(2 * self.target_length) + 1, self.max_latent_len))
+        k = int(torch.randint(1, k_max, (1,)).item())
         # Reuse the main forward's z_tilde: the encoder and mixed-attention
         # stack are deterministic in x, so re-running them just to truncate
         # latents doubles training wall-clock for no reason. We decode a
@@ -110,7 +121,19 @@ class ARVAELoss(nn.Module):
 
         length_penalty = length_penalty_linear + length_penalty_quad
 
-        total = recon_main + self.matryoshka_weight * recon_matryoshka + length_penalty
+        # ------ length diversity bonus -----------------------------------------
+        # Encourage different images to use different effective lengths.
+        # ∂(-Var)/∂L_i = -2(L_i - mean) / B  pushes each sample AWAY from the
+        # batch mean: samples with naturally longer length grow longer, shorter
+        # ones shrink.  The reconstruction loss provides the natural brake
+        # (simple images can afford shorter lengths; complex images need more).
+        length_var = out["effective_length"].var()
+        length_diversity = -self.diversity_weight * length_var
+
+        total = (recon_main
+                 + self.matryoshka_weight * recon_matryoshka
+                 + length_penalty
+                 + length_diversity)
 
         # ------ dual variable update (train only) ----------------------------
         if train:
@@ -129,6 +152,8 @@ class ARVAELoss(nn.Module):
             "beta": self.beta.detach().clone(),
             "length_penalty": length_penalty.detach(),
             "length_penalty_quad": length_penalty_quad.detach(),
+            "length_diversity": length_diversity.detach(),
+            "length_var": length_var.detach(),
             "matryoshka_k": torch.tensor(k, device=x.device),
             # Pass through the main forward output so callers (e.g. the TB
             # logger) can read gate / x_hat without an extra forward pass.

@@ -245,6 +245,7 @@ def train(
         matryoshka_weight=loss_cfg["matryoshka_weight"],
         max_latent_len=cfg["model"]["max_latent_len"],
         quadratic_weight=loss_cfg.get("quadratic_weight", 0.1),
+        diversity_weight=loss_cfg.get("diversity_weight", 0.0),
         lpips_net=loss_cfg.get("lpips_net", "vgg"),
         strict_lpips=loss_cfg.get("strict_lpips", True),
     ).to(device)
@@ -340,6 +341,7 @@ def train(
                     avg_length=metrics["avg_length"],
                     beta=metrics["beta"],
                     length_penalty_quad=metrics["length_penalty_quad"],
+                    length_var=metrics["length_var"],
                     lr=torch.tensor(current_lr),
                 )
 

@@ -35,6 +35,13 @@ loss:
   # own and crowding beta out of the optimisation. With a softer matryoshka
   # the Lagrangian dual variable has room to actually do its job.
   matryoshka_weight: 0.25
+  # Length diversity: -λ * Var(effective_length). Encourages different
+  # images to use different effective lengths (fixes gate_std → 0 collapse).
+  # The batch-mean length penalty applies identical gradient to all samples,
+  # so without this term the model converges to a uniform "one-size" length.
+  # 0.1 is a moderate starting point; increase to 0.5 if gate_std stays
+  # below 0.1 after 10k steps, decrease if training becomes unstable.
+  diversity_weight: 0.1
   lpips_net: vgg           # vgg = standard for generative training (StyleGAN/VQ-GAN); alex is faster but weaker
   strict_lpips: true       # require real LPIPS package; false only for tests
 

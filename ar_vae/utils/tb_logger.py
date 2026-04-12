@@ -101,6 +101,8 @@ class TensorBoardLogger:
             "avg_length",
             "beta",
             "length_penalty",
+            "length_diversity",
+            "length_var",
         )
         for k in scalar_keys:
             if k in loss_metrics:

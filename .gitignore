@@ -54,6 +54,7 @@ logs/
 *.ckpt
 *.safetensors
 *.bin
+models/
 
 # TensorBoard event files
 events.out.tfevents.*

@@ -11,15 +11,21 @@ from .perceptual import PerceptualLoss
 
 
 class ARVAELoss(nn.Module):
-    """Composite loss as specified in CLAUDE.md.
+    """Composite loss with Augmented Lagrangian length control.
 
     L = L1(x, x_hat)
         + lpips_weight * LPIPS(x, x_hat)
         + matryoshka_weight * [L1_k + lpips_weight * LPIPS_k]
         + beta * (avg_length - target_length)
+        + (quadratic_weight / 2) * (avg_length - target_length)^2
 
-    beta is a dual variable updated *outside* the computation graph via
-    projected gradient ascent whenever ``train=True``:
+    The quadratic penalty (ρ/2 term) provides gradient signal from step 1
+    regardless of beta, solving the cold-start problem where beta stays at 0
+    when avg_length <= target_length.  Beta is still updated via projected
+    dual ascent for asymptotic exactness (standard Augmented Lagrangian /
+    Method of Multipliers).
+
+    beta update rule (train only):
 
         beta <- clip(beta + beta_lr * (avg_length - target_length), 0, beta_max)
     """
@@ -33,6 +39,7 @@ class ARVAELoss(nn.Module):
         beta_max: float = 10.0,
         matryoshka_weight: float = 0.5,
         max_latent_len: int = 32,
+        quadratic_weight: float = 0.1,
         perceptual: PerceptualLoss | None = None,
         lpips_net: str = "vgg",
         strict_lpips: bool = True,
@@ -44,8 +51,9 @@ class ARVAELoss(nn.Module):
         self.beta_max = float(beta_max)
         self.matryoshka_weight = float(matryoshka_weight)
         self.max_latent_len = int(max_latent_len)
+        self.quadratic_weight = float(quadratic_weight)
 
-        if perceptual is None:
+        if perceptual is None and self.lpips_weight > 0.0:
             perceptual = PerceptualLoss(net=lpips_net, strict=strict_lpips)
         self.perceptual = perceptual
 
@@ -63,13 +71,15 @@ class ARVAELoss(nn.Module):
         out = model(x)
         x_hat = out["x_hat"]
         l1 = F.l1_loss(x_hat, x)
-        lpips_main = self.perceptual(x_hat, x).mean()
+        lpips_main = self._perceptual_value(x_hat, x)
         recon_main = l1 + self.lpips_weight * lpips_main
 
         # ------ matryoshka auxiliary (random prefix) -------------------------
-        # k ~ Uniform{1, ..., max_latent_len} inclusive on both ends, per spec.
-        # torch.randint's upper bound is exclusive so we pass max_latent_len+1.
-        k = int(torch.randint(1, self.max_latent_len + 1, (1,)).item())
+        # k ~ Uniform{1, ..., max_latent_len - 1}. We deliberately exclude
+        # k == max_latent_len because in that case the truncation is a no-op
+        # and the matryoshka step duplicates recon_main, wasting one decoder
+        # forward per ~max_latent_len steps for zero learning signal.
+        k = int(torch.randint(1, self.max_latent_len, (1,)).item())
         # Reuse the main forward's z_tilde: the encoder and mixed-attention
         # stack are deterministic in x, so re-running them just to truncate
         # latents doubles training wall-clock for no reason. We decode a
@@ -81,20 +91,24 @@ class ARVAELoss(nn.Module):
             z_tilde_k[:, k:] = 0.0
         x_hat_k = model.decoder(z_tilde_k)
         l1_k = F.l1_loss(x_hat_k, x)
-        lpips_k = self.perceptual(x_hat_k, x).mean()
+        lpips_k = self._perceptual_value(x_hat_k, x)
         recon_matryoshka = l1_k + self.lpips_weight * lpips_k
 
-        # ------ length penalty with current beta -----------------------------
+        # ------ length penalty (Augmented Lagrangian) --------------------------
         avg_length = out["effective_length"].mean()
-        # Use the *current* dual variable; no grad flows through beta itself.
-        # Clone so the later in-place update of ``self.beta`` does not
-        # invalidate the autograd graph.
-        # Note: the penalty is symmetric (can go negative when avg < target),
-        # per CLAUDE.md §数学公式. Combined with beta >= 0 and the projected
-        # dual ascent below, this is a textbook Lagrangian. If in practice we
-        # see β oscillation, consider switching to `torch.relu(avg - target)`.
+        length_dev = avg_length - self.target_length
+
+        # Linear term: standard Lagrangian dual variable.
         beta_now = self.beta.detach().clone()
-        length_penalty = beta_now * (avg_length - self.target_length)
+        length_penalty_linear = beta_now * length_dev
+
+        # Quadratic term (ρ/2 * deviation²): provides gradient from step 1
+        # regardless of beta. This is the "augmented" part of ALM — it makes
+        # the sub-problem better conditioned and ensures the length constraint
+        # is never invisible to the optimiser.
+        length_penalty_quad = 0.5 * self.quadratic_weight * length_dev ** 2
+
+        length_penalty = length_penalty_linear + length_penalty_quad
 
         total = recon_main + self.matryoshka_weight * recon_matryoshka + length_penalty
 
@@ -114,8 +128,14 @@ class ARVAELoss(nn.Module):
             "avg_length": avg_length.detach(),
             "beta": self.beta.detach().clone(),
             "length_penalty": length_penalty.detach(),
+            "length_penalty_quad": length_penalty_quad.detach(),
             "matryoshka_k": torch.tensor(k, device=x.device),
             # Pass through the main forward output so callers (e.g. the TB
             # logger) can read gate / x_hat without an extra forward pass.
             "model_out": out,
         }
+
+    def _perceptual_value(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if self.lpips_weight <= 0.0 or self.perceptual is None:
+            return pred.new_zeros(())
+        return self.perceptual(pred, target).mean()

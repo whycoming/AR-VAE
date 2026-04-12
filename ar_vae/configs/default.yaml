@@ -11,16 +11,30 @@ model:
   image_size: 224
   dropout: 0.0
   gate_init_bias: 2.0
-  dinov3_model_name: facebook/dinov3-vitb16-pretrain-lvd1689m
+  dinov3_model_name: /mnt/AR-VAE/models/dinov3-vitb16-pretrain-lvd1689m
   dinov3_num_prefix_tokens: 5  # 1 CLS + 4 register tokens
 
 loss:
-  target_length: 8.0
+  # target_length is set BELOW the unconstrained natural operating point
+  # observed in the stage-1 run (~3.5 with matryoshka_weight=0.5). Lowering
+  # matryoshka_weight to 0.25 raises the natural length, so 3.5 should now
+  # be reachable from above and let beta become non-zero. If a probe shows
+  # the natural length is still below 3.5, lower target further.
+  target_length: 3.5
   lpips_weight: 1.0
   beta_init: 0.0
   beta_lr: 0.01
   beta_max: 10.0
-  matryoshka_weight: 0.5
+  # Augmented Lagrangian quadratic penalty coefficient (ρ). Provides gradient
+  # signal on length from step 1, even when beta is still 0. Higher values
+  # give stronger length control but may fight reconstruction quality.
+  # 0.1 is a conservative starting point; increase to 0.5 if length still
+  # drifts, decrease to 0.01 if reconstruction degrades.
+  quadratic_weight: 0.1
+  # Lowered from 0.5 → 0.25: matryoshka was driving avg_length down on its
+  # own and crowding beta out of the optimisation. With a softer matryoshka
+  # the Lagrangian dual variable has room to actually do its job.
+  matryoshka_weight: 0.25
   lpips_net: vgg           # vgg = standard for generative training (StyleGAN/VQ-GAN); alex is faster but weaker
   strict_lpips: true       # require real LPIPS package; false only for tests
 
@@ -34,7 +48,7 @@ optim:
 
 data:
   dataset: imagenet100
-  data_root: ./data/imagenet100
+  data_root: /mnt/AR-VAE/data/mini_imagenet/mini_imagenet
   batch_size: 32
   num_workers: 8
   image_size: 224
@@ -46,8 +60,12 @@ train:
   gradient_checkpointing: false
   log_every: 50
   eval_every: 2000
-  save_every: 5000
+  eval_max_batches: 20       # cap val pass length so it stays cheap
+  save_every: 10000
+  keep_last_checkpoints: 5   # rotate ckpts to bound disk usage
   image_log_every: 500       # how often to push reconstruction image grids to TB
+  watchdog_warmup_steps: 5000  # don't bark before LR warmup + early stabilisation
+  watchdog_length_tol: 0.5     # warn if |avg-target|/target exceeds this while beta==0
   output_dir: ./outputs
   tb_dir: ./outputs/tb       # tensorboard event directory
   seed: 42

@@ -75,6 +75,52 @@ def test_beta_decreases_when_length_below_target() -> None:
     assert end < start, f"beta did not decrease: {start} -> {end}"
 
 
+def test_quadratic_penalty_provides_gradient_when_beta_zero() -> None:
+    """Even with beta=0 and avg_length < target, the quadratic term should
+    produce a non-zero length penalty and gradient on gates."""
+    torch.manual_seed(0)
+    model = _tiny_model().train()
+    loss_fn = ARVAELoss(
+        target_length=100.0,  # way above natural length -> delta < 0
+        beta_init=0.0,
+        beta_lr=0.0,  # freeze beta at 0
+        quadratic_weight=1.0,
+        matryoshka_weight=0.0,
+        max_latent_len=8,
+        strict_lpips=False,
+    )
+    x = torch.randn(2, 3, 224, 224)
+    metrics = loss_fn(model, x, train=True)
+    # Beta is 0 but quadratic penalty should be positive (deviation² > 0)
+    assert metrics["length_penalty_quad"].item() > 0.0
+    # Gradient should flow through the quadratic term to the gate
+    metrics["total"].backward()
+    gate_proj = model.gate.proj
+    assert gate_proj.weight.grad is not None
+    assert gate_proj.weight.grad.abs().sum().item() > 0.0
+
+
+def test_quadratic_penalty_zero_at_target() -> None:
+    """When avg_length == target_length, quadratic penalty should be ~0."""
+    torch.manual_seed(0)
+    model = _tiny_model().eval()
+    loss_fn = ARVAELoss(
+        target_length=0.0,  # doesn't matter, we check the formula
+        beta_init=0.0,
+        quadratic_weight=1.0,
+        matryoshka_weight=0.0,
+        max_latent_len=8,
+        strict_lpips=False,
+    )
+    x = torch.randn(2, 3, 224, 224)
+    out = model(x)
+    avg_len = out["effective_length"].mean().item()
+    # Now set target to exactly the current avg_length
+    loss_fn.target_length = avg_len
+    metrics = loss_fn(model, x, train=False)
+    assert metrics["length_penalty_quad"].item() < 1e-4
+
+
 def test_beta_frozen_in_eval() -> None:
     torch.manual_seed(0)
     model = _tiny_model().eval()

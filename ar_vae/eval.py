@@ -29,6 +29,13 @@ def load_yaml(path: str | Path) -> dict[str, Any]:
         return yaml.safe_load(f)
 
 
+def should_compute_lpips(cfg: dict[str, Any], with_lpips: bool | None) -> bool:
+    """Resolve eval LPIPS behavior from CLI override and config."""
+    if with_lpips is not None:
+        return with_lpips
+    return float(cfg["loss"].get("lpips_weight", 0.0)) > 0.0
+
+
 def psnr(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     mse = F.mse_loss(pred, target, reduction="none").mean(dim=(1, 2, 3))
     return 10.0 * torch.log10(1.0 / (mse + 1e-10))
@@ -178,6 +185,16 @@ def main() -> None:
         action="store_true",
         help="Skip matplotlib visualisation (compute metrics only).",
     )
+    parser.add_argument(
+        "--with-lpips",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Compute LPIPS during evaluation. By default this follows "
+            "loss.lpips_weight > 0 from the config. Use --no-with-lpips to skip "
+            "LPIPS and avoid downloading perceptual backbones."
+        ),
+    )
     args = parser.parse_args()
 
     logger = setup_logger()
@@ -199,10 +216,16 @@ def main() -> None:
         synthetic_fallback=args.synthetic_data,
     )
 
-    perceptual = PerceptualLoss(
-        net=cfg["loss"].get("lpips_net", "vgg"),
-        strict=cfg["loss"].get("strict_lpips", True),
-    ).to(device)
+    compute_lpips = should_compute_lpips(cfg, args.with_lpips)
+    perceptual = None
+    if compute_lpips:
+        perceptual = PerceptualLoss(
+            net=cfg["loss"].get("lpips_net", "vgg"),
+            strict=cfg["loss"].get("strict_lpips", True),
+        ).to(device)
+        logger.info(f"LPIPS enabled with net={cfg['loss'].get('lpips_net', 'vgg')}")
+    else:
+        logger.warning("LPIPS disabled for evaluation; lpips metrics will be 0.0.")
 
     prefix_lens = [1, 2, 4, 8, 16, 32]
     curve = reconstruction_curve(model, loader, device, prefix_lens, perceptual)

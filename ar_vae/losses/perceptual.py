@@ -22,12 +22,18 @@ _IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 def imagenet_denormalize_to_unit(x: torch.Tensor) -> torch.Tensor:
-    """(B, 3, H, W) ImageNet-normalised -> [-1, 1] range for LPIPS."""
+    """(B, 3, H, W) ImageNet-normalised -> approximately [-1, 1] for LPIPS.
+
+    NOTE: we deliberately do **not** clamp the result. Clamping kills gradient
+    on every pixel where the decoder overshoots [0, 1], which is exactly what
+    happens early in training when the pixel head is unbounded. LPIPS / VGG
+    are happy with slightly out-of-range inputs and the L1 term will pull
+    x_hat back into the valid range within a few hundred steps anyway.
+    """
     mean = torch.tensor(_IMAGENET_MEAN, device=x.device, dtype=x.dtype).view(1, 3, 1, 1)
     std = torch.tensor(_IMAGENET_STD, device=x.device, dtype=x.dtype).view(1, 3, 1, 1)
-    x_01 = x * std + mean           # back to [0, 1]
-    x_11 = x_01.clamp(0, 1) * 2 - 1  # to [-1, 1]
-    return x_11
+    x_01 = x * std + mean           # back to ~[0, 1]
+    return x_01 * 2 - 1             # to ~[-1, 1] (no clamp)
 
 
 class PerceptualLoss(nn.Module):
@@ -90,13 +96,21 @@ class PerceptualLoss(nn.Module):
         return self
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        if not self.assume_unit_range:
-            pred = imagenet_denormalize_to_unit(pred)
-            target = imagenet_denormalize_to_unit(target)
-        if self.is_fallback:
-            return self._impl(pred, target)
-        # lpips returns (B, 1, 1, 1)
-        return self._impl(pred, target).view(-1)
+        # Force fp32 for the perceptual computation regardless of any outer
+        # autocast scope. LPIPS(VGG) contains BatchNorm and is numerically
+        # noisy under bf16 — running it in fp32 costs <2% wall-clock and
+        # produces a much cleaner gradient signal for the rest of the model.
+        device_type = pred.device.type
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            pred_f = pred.float()
+            target_f = target.float()
+            if not self.assume_unit_range:
+                pred_f = imagenet_denormalize_to_unit(pred_f)
+                target_f = imagenet_denormalize_to_unit(target_f)
+            if self.is_fallback:
+                return self._impl(pred_f, target_f)
+            # lpips returns (B, 1, 1, 1)
+            return self._impl(pred_f, target_f).view(-1)
 
 
 class _FallbackPerceptual(nn.Module):

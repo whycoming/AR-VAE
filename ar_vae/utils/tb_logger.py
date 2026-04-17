@@ -2,8 +2,8 @@
 
 Tracks every metric the project's diagnostics rely on:
 
-  - scalars: total / l1 / lpips / recon_main / recon_matryoshka / avg_length /
-    beta / length_penalty / lr / gate_std / gate_mean
+  - scalars: total / l1 / lpips / distortion / avg_length / rate_penalty /
+    lam / lr / gate_std / gate_mean
   - histogram: per-position gate value distribution (the "gate_distribution"
     bar chart from CLAUDE.md's diagnostics list)
   - images: a small grid of (target, reconstruction) pairs at a fixed sample
@@ -96,13 +96,10 @@ class TensorBoardLogger:
             "total",
             "l1",
             "lpips",
-            "recon_main",
-            "recon_matryoshka",
+            "distortion",
             "avg_length",
-            "beta",
-            "length_penalty",
-            "length_diversity",
-            "length_var",
+            "rate_penalty",
+            "lam",
         )
         for k in scalar_keys:
             if k in loss_metrics:

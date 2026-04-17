@@ -15,34 +15,21 @@ model:
   dinov3_num_prefix_tokens: 5  # 1 CLS + 4 register tokens
 
 loss:
-  # target_length is set BELOW the unconstrained natural operating point
-  # observed in the stage-1 run (~3.5 with matryoshka_weight=0.5). Lowering
-  # matryoshka_weight to 0.25 raises the natural length, so 3.5 should now
-  # be reachable from above and let beta become non-zero. If a probe shows
-  # the natural length is still below 3.5, lower target further.
-  target_length: 3.5
+  # Rate-Distortion Lagrangian (Variant I):
+  #   L = L1 + lpips_weight * LPIPS + lam * sum_t g_t
+  #
+  # lam is the Shannon R-D slope — the only knob that trades reconstruction
+  # quality against code length. There is no "target length": sweep a few
+  # values of lam to pick the operating point you want.
+  #
+  # Rule of thumb (start here, then sweep):
+  #   lam = 0.01   -> long codes (~20+ tokens), sharp reconstruction
+  #   lam = 0.05   -> medium    (~8-12 tokens)
+  #   lam = 0.1    -> shorter   (~4-6 tokens)
+  #   lam = 0.3+   -> aggressive compression (~1-3 tokens), visibly blurry
+  lam: 0.05
   lpips_weight: 1.0
-  beta_init: 0.0
-  beta_lr: 0.01
-  beta_max: 10.0
-  # Augmented Lagrangian quadratic penalty coefficient (ρ). Provides gradient
-  # signal on length from step 1, even when beta is still 0. Higher values
-  # give stronger length control but may fight reconstruction quality.
-  # 0.1 is a conservative starting point; increase to 0.5 if length still
-  # drifts, decrease to 0.01 if reconstruction degrades.
-  quadratic_weight: 0.1
-  # Lowered from 0.5 → 0.25: matryoshka was driving avg_length down on its
-  # own and crowding beta out of the optimisation. With a softer matryoshka
-  # the Lagrangian dual variable has room to actually do its job.
-  matryoshka_weight: 0.25
-  # Length diversity: -λ * Var(effective_length). Encourages different
-  # images to use different effective lengths (fixes gate_std → 0 collapse).
-  # The batch-mean length penalty applies identical gradient to all samples,
-  # so without this term the model converges to a uniform "one-size" length.
-  # 0.1 is a moderate starting point; increase to 0.5 if gate_std stays
-  # below 0.1 after 10k steps, decrease if training becomes unstable.
-  diversity_weight: 0.1
-  lpips_net: vgg           # vgg = standard for generative training (StyleGAN/VQ-GAN); alex is faster but weaker
+  lpips_net: vgg           # vgg = standard for generative training; alex is faster but weaker
   strict_lpips: true       # require real LPIPS package; false only for tests
 
 optim:
@@ -71,8 +58,6 @@ train:
   save_every: 10000
   keep_last_checkpoints: 5   # rotate ckpts to bound disk usage
   image_log_every: 500       # how often to push reconstruction image grids to TB
-  watchdog_warmup_steps: 5000  # don't bark before LR warmup + early stabilisation
-  watchdog_length_tol: 0.5     # warn if |avg-target|/target exceeds this while beta==0
   output_dir: ./outputs
   tb_dir: ./outputs/tb       # tensorboard event directory
   seed: 42

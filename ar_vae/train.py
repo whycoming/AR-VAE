@@ -132,56 +132,6 @@ def _rotate_checkpoints(output_dir: Path, keep_last: int) -> None:
             pass
 
 
-class LengthWatchdog:
-    """Warn (rate-limited) if avg_length stays far from target while beta is pinned at 0.
-
-    This catches the stage-1 silent failure mode where the run completed
-    200k steps with the dual variable never participating.
-    """
-
-    def __init__(
-        self,
-        target_length: float,
-        warmup_steps: int,
-        tol: float,
-        logger: logging.Logger,
-        warn_every: int = 5000,
-    ) -> None:
-        self.target_length = float(target_length)
-        self.warmup_steps = int(warmup_steps)
-        self.tol = float(tol)
-        self.logger = logger
-        self.warn_every = int(warn_every)
-        self.ema: float | None = None
-        self.ema_alpha = 0.99
-        self._last_warned: int = -10**9
-
-    def update(self, avg_length: float) -> None:
-        if self.ema is None:
-            self.ema = float(avg_length)
-        else:
-            self.ema = self.ema_alpha * self.ema + (1.0 - self.ema_alpha) * float(avg_length)
-
-    def maybe_warn(self, step: int, beta: float) -> None:
-        if self.ema is None or step < self.warmup_steps:
-            return
-        rel = abs(self.ema - self.target_length) / max(1e-6, self.target_length)
-        if rel <= self.tol:
-            return
-        if beta > 1e-6:
-            return  # beta is doing its job
-        if step - self._last_warned < self.warn_every:
-            return
-        self._last_warned = step
-        self.logger.warning(
-            f"[length-watchdog] step={step} ema_avg_length={self.ema:.3f} "
-            f"target={self.target_length:.3f} rel_dev={rel:.2f} beta={beta:.3e}. "
-            "Lagrangian dual variable is inactive — the run is effectively "
-            "unconstrained on length. Consider lowering target_length or "
-            "matryoshka_weight."
-        )
-
-
 def validate_loss_config(
     loss_cfg: dict[str, Any],
     *,
@@ -237,15 +187,8 @@ def train(
     for warning in validate_loss_config(loss_cfg, allow_no_lpips=allow_no_lpips):
         logger.warning(warning)
     loss_fn = ARVAELoss(
-        target_length=loss_cfg["target_length"],
+        lam=loss_cfg["lam"],
         lpips_weight=loss_cfg["lpips_weight"],
-        beta_init=loss_cfg["beta_init"],
-        beta_lr=loss_cfg["beta_lr"],
-        beta_max=loss_cfg["beta_max"],
-        matryoshka_weight=loss_cfg["matryoshka_weight"],
-        max_latent_len=cfg["model"]["max_latent_len"],
-        quadratic_weight=loss_cfg.get("quadratic_weight", 0.1),
-        diversity_weight=loss_cfg.get("diversity_weight", 0.0),
         lpips_net=loss_cfg.get("lpips_net", "vgg"),
         strict_lpips=loss_cfg.get("strict_lpips", True),
     ).to(device)
@@ -289,13 +232,6 @@ def train(
     eval_max_batches = int(cfg["train"].get("eval_max_batches", 20))
     keep_last_ckpts = int(cfg["train"].get("keep_last_checkpoints", 0))
 
-    watchdog = LengthWatchdog(
-        target_length=float(loss_cfg["target_length"]),
-        warmup_steps=int(cfg["train"].get("watchdog_warmup_steps", 5000)),
-        tol=float(cfg["train"].get("watchdog_length_tol", 0.5)),
-        logger=logger,
-    )
-
     # ---- loop --------------------------------------------------------------
     step = 0
     if resume is not None:
@@ -336,12 +272,9 @@ def train(
                     total=metrics["total"],
                     l1=metrics["l1"],
                     lpips=metrics["lpips"],
-                    recon_main=metrics["recon_main"],
-                    recon_matryoshka=metrics["recon_matryoshka"],
+                    distortion=metrics["distortion"],
                     avg_length=metrics["avg_length"],
-                    beta=metrics["beta"],
-                    length_penalty_quad=metrics["length_penalty_quad"],
-                    length_var=metrics["length_var"],
+                    rate_penalty=metrics["rate_penalty"],
                     lr=torch.tensor(current_lr),
                 )
 
@@ -365,10 +298,6 @@ def train(
                             x_hat=model_out["x_hat"],
                             step=step,
                         )
-
-                # length / dual-variable watchdog ----------------------------
-                watchdog.update(float(metrics["avg_length"].item()))
-                watchdog.maybe_warn(step, float(metrics["beta"].item()))
 
                 if step % cfg["train"]["log_every"] == 0:
                     metric_logger.log(step)

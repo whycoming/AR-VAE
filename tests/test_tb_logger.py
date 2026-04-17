@@ -16,11 +16,10 @@ def test_tb_logger_roundtrip(tmp_path: Path) -> None:
             "total": torch.tensor(1.23),
             "l1": torch.tensor(0.4),
             "lpips": torch.tensor(0.2),
-            "recon_main": torch.tensor(0.6),
-            "recon_matryoshka": torch.tensor(0.7),
+            "distortion": torch.tensor(0.6),
             "avg_length": torch.tensor(5.5),
-            "beta": torch.tensor(0.1),
-            "length_penalty": torch.tensor(-0.05),
+            "rate_penalty": torch.tensor(0.275),
+            "lam": torch.tensor(0.05),
         }
         model_out = {
             "gates": torch.linspace(1, 0, 8).unsqueeze(0).expand(4, -1).contiguous(),

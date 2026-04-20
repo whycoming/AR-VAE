@@ -4,7 +4,7 @@
 
 一个**信息密度自适应**的图像 tokenizer：将图像编码为**变长**的连续 latent token 序列。简单图像用少量 token，复杂图像用更多 token。整个系统在单张 RTX 4090 (24GB) 上可训练、可推理。
 
-> Status: code-complete, 21/21 tests passing, reviewed and ready for training. Not yet trained on real data.
+> Status: trained on ImageNet-100 for 200k steps (~31h on RTX 4090). Final val LPIPS 0.23, L1 0.25, avg effective length 5.7 tokens. See [Training Results](#training-results) for analysis.
 
 ---
 
@@ -89,6 +89,10 @@ $$
 $$
 
 这样不需要手调长度惩罚系数 — 只需要设定目标平均长度 `L_target`，β 会自动收敛。
+
+**Gate warm-up phase** — 冷启动时 decoder 还没学会依赖 $z$，可以用位置 query 输出"均值图像"来最小化 L1 + LPIPS。此时 $\partial D / \partial g_t \approx 0$，任何微小长度惩罚都会把 gate 全部关死，Matryoshka 也失效（所有前缀产出相同的退化重建）。实验证实：不加 warm-up 训 100 步内 `avg_length` 从 10 跌到 0.02，distortion 和 distortion_matryoshka 完全相等。
+
+修复方案：前 2000 步 bypass gate（`z_tilde = z`），只用 distortion + Matryoshka 训练，强制 decoder 依赖 $z$。结束后释放 gate，此时关闭 gate 会显著抬高 distortion，产生正确的反坍塌梯度。
 
 ---
 
@@ -197,6 +201,58 @@ AR-VAE/
 
 ---
 
+## Training Results
+
+**Setup**: ImageNet-100，batch size 32，bf16，RTX 4090（共享 GPU，另一进程占 ~5 GB），200k steps，~31.4 小时。配置见 `ar_vae/configs/run_20260418.yaml`。
+
+### Loss trajectory (train)
+
+| step | total | L1 | LPIPS | distortion | distortion_matryoshka | avg_length | β |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 2.94 | 1.16 | 0.791 | 1.956 | 1.967 | 10.00 | 0.00 |
+| 2000 | 2.20 | 0.858 | 0.607 | 1.465 | 1.464 | 12.06 | 0.00 |
+| 5000 | 1.76 | 0.584 | 0.569 | 1.153 | 1.211 | 4.07 | 0.00 |
+| 10000 | 1.53 | 0.454 | 0.536 | 0.990 | 1.073 | 7.56 | 0.00 |
+| 20000 | 1.26 | 0.364 | 0.435 | 0.798 | 0.921 | 7.56 | 0.00 |
+| 50000 | 0.944 | 0.287 | 0.315 | 0.602 | 0.683 | 7.75 | 0.00 |
+| 100000 | 0.782 | 0.244 | 0.247 | 0.491 | 0.581 | 5.77 | 0.00 |
+| 150000 | 0.707 | 0.222 | 0.224 | 0.446 | 0.521 | 5.61 | 0.00 |
+| 199950 | **0.689** | **0.218** | **0.220** | **0.438** | **0.502** | **5.72** | **0.00** |
+
+### Validation (ImageNet-100 val)
+
+| step | L1 | LPIPS | avg_length | gate_std |
+|---:|---:|---:|---:|---:|
+| 2000 | 0.900 | 0.603 | 12.20 | 3.39 |
+| 10000 | 0.481 | 0.537 | 7.32 | 0.78 |
+| 20000 | 0.382 | 0.441 | 7.40 | 0.45 |
+| 50000 | 0.313 | 0.317 | 7.86 | 0.18 |
+| 100000 | 0.271 | 0.255 | 5.81 | 0.098 |
+| 150000 | **0.253** | **0.233** | **5.61** | **0.083** |
+
+### 观察
+
+**工作良好的部分** ✅
+
+- **冷启动坍塌被解决**：加入 gate warm-up 后，`avg_length` 稳定收敛，全程未坍塌。warm-up 前训练试跑过两次，100 步内就跌到 0.02 并卡死，对比明显。
+- **Matryoshka 提供了有效的反坍塌信号**：`distortion_matryoshka > distortion` 的差值稳定在 ~0.07（0.438 vs 0.502），说明截断确实"贵"，decoder 学会用前缀含义。若此 gap ≈ 0，就是 decoder 忽略 $z$ 的信号。
+- **拉格朗日 β 正确表达不等式约束**：整个训练中 β 始终 = 0，avg_length 自行收敛到 5.7（< target=8）。模型在 $\bar{L} \le 8$ 的可行域内自动选择了更紧凑的操作点 —— 这正是 Lagrangian 对 $\le$ 约束的预期行为。
+- **前重要、后次要先验被学到**：`gate_pos/g_t` 在训练早期就形成单调阶梯，前 ~6 个位置保持在 ~1，$g_{30}$ 接近 0。
+
+**已知局限 / 未解决** ⚠️
+
+- **Per-sample 自适应性在训练过程中衰减**：`gate_std`（样本间有效长度标准差）从 step 2k 的 3.39 降到 150k 的 0.083。也就是说，最终所有图像被分配**几乎相同**的有效长度（~5.7 ± 0.08 个 token），并没有如设计目标那样简单图短、复杂图长。Matryoshka + Lagrangian 的组合保证了单调前缀结构，但没有显式奖励"为不同图像分配不同长度"。想要恢复自适应性，需要设计一个新机制（例如基于图像复杂度的长度目标、或在 Matryoshka 中用 per-sample $k$）。
+- **重建模糊**：最终 LPIPS ~0.22，结构和颜色准确但纹理细节丢失。L1 + LPIPS 的设计决策意味着无法达到 GAN-level 锐度，这是已知 trade-off（见 CLAUDE.md 的架构决策）。
+- **Train/val 有 ~10% gap**：L1 0.218 vs 0.253，LPIPS 0.220 vs 0.233，轻度过拟合 ImageNet-100，符合 100 类 × ~1300 张的数据量规模。
+
+### 可复现
+
+```bash
+python -m ar_vae.train --config ar_vae/configs/run_20260418.yaml
+```
+
+---
+
 ## 默认超参数
 
 | 类别 | 参数 | 值 |
@@ -209,6 +265,7 @@ AR-VAE/
 | Loss | `lpips_net` | vgg |
 | Loss | `matryoshka_weight` | 0.5 |
 | Loss | `beta_lr` / `beta_max` | 0.01 / 10.0 |
+| Loss | `gate_warmup_steps` | 2000 (bypass gate until decoder depends on $z$) |
 | Optim | `lr` / `weight_decay` | 1e-4 / 0.05 |
 | Optim | `warmup_steps` / `total_steps` | 2000 / 200000 |
 | Optim | `grad_clip` | 1.0 |

@@ -1,0 +1,62 @@
+model:
+  patch_dim: 768
+  latent_dim: 768
+  num_encoder_layers: 8
+  num_decoder_layers: 8
+  num_heads: 12
+  ffn_dim: 3072
+  max_latent_len: 32
+  num_patches: 196
+  patch_size: 16
+  image_size: 224
+  dropout: 0.0
+  gate_init_bias: 2.0
+  dinov3_model_name: /mnt/AR-VAE/models/dinov3-vitb16-pretrain-lvd1689m
+  dinov3_num_prefix_tokens: 5  # 1 CLS + 4 register tokens
+
+loss:
+  # Matryoshka + Lagrangian dual-ascent beta (per CLAUDE.md).
+  # Matryoshka prevents cold-start gate collapse; beta (starting at 0, grown
+  # by dual ascent only when avg_length > target) selects the operating
+  # point without hand-tuning a fixed lambda.
+  target_length: 8.0        # desired average effective length
+  lpips_weight: 1.0
+  lpips_net: vgg
+  strict_lpips: true
+  beta_init: 0.0            # dual variable starts at 0 — decoder gets to learn first
+  beta_lr: 0.01             # dual ascent step
+  beta_max: 10.0
+  matryoshka_weight: 0.5    # weight on the aux prefix reconstruction term
+  gate_warmup_steps: 2000   # steps where gate is bypassed so decoder learns to use z;
+                            # without warm-up, decoder converges on a mean-image solution
+                            # that ignores z and gates collapse to zero in ~100 steps
+
+optim:
+  lr: 1.0e-4
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  warmup_steps: 2000
+  total_steps: 200000
+  grad_clip: 1.0
+
+data:
+  dataset: imagenet100
+  data_root: /mnt/AR-VAE/data/mini_imagenet/mini_imagenet
+  batch_size: 32
+  num_workers: 8
+  image_size: 224
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+
+train:
+  precision: bf16
+  gradient_checkpointing: false
+  log_every: 50
+  eval_every: 2000
+  eval_max_batches: 20       # cap val pass length so it stays cheap
+  save_every: 10000
+  keep_last_checkpoints: 5   # rotate ckpts to bound disk usage
+  image_log_every: 500       # how often to push reconstruction image grids to TB
+  output_dir: ./outputs/run_20260418
+  tb_dir: ./outputs/run_20260418/tb       # tensorboard event directory
+  seed: 42

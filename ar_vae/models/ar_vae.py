@@ -91,10 +91,16 @@ class ARVAE(nn.Module):
         self,
         x: torch.Tensor,
         prefix_len: Optional[int] = None,
+        use_gate: bool = True,
     ) -> dict[str, torch.Tensor]:
         """
         x: (B, 3, H, W) — ImageNet-normalised images.
         prefix_len: if given, zero out latents beyond this index before decoding.
+        use_gate: when False, decoder sees raw z (gate still computed for logging).
+                  Used during the gate warm-up phase so the decoder learns to
+                  depend on z before the gate is allowed to close — without this,
+                  the decoder converges on a "mean image" reconstruction that
+                  ignores z entirely, and gates collapse to zero.
 
         Returns a dict with keys:
             x_hat, z, z_tilde, gates, alphas, effective_length, latent_hidden
@@ -107,17 +113,18 @@ class ARVAE(nn.Module):
         gates, alphas = self.gate(latent_hidden)             # (B, T), (B, T)
 
         z_tilde = z * gates.unsqueeze(-1)                    # (B, T, D)
+        z_recon = z if not use_gate else z_tilde             # decoder input before prefix mask
 
         if prefix_len is not None:
             if prefix_len < 0 or prefix_len > z_tilde.shape[1]:
                 raise ValueError(
                     f"prefix_len must be in [0, {z_tilde.shape[1]}], got {prefix_len}"
                 )
-            mask = torch.zeros_like(z_tilde)
+            mask = torch.zeros_like(z_recon)
             mask[:, :prefix_len] = 1.0
-            z_input = z_tilde * mask
+            z_input = z_recon * mask
         else:
-            z_input = z_tilde
+            z_input = z_recon
 
         x_hat = self.decoder(z_input)
 

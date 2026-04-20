@@ -187,8 +187,14 @@ def train(
     for warning in validate_loss_config(loss_cfg, allow_no_lpips=allow_no_lpips):
         logger.warning(warning)
     loss_fn = ARVAELoss(
-        lam=loss_cfg["lam"],
+        target_length=loss_cfg["target_length"],
         lpips_weight=loss_cfg["lpips_weight"],
+        beta_init=loss_cfg.get("beta_init", 0.0),
+        beta_lr=loss_cfg.get("beta_lr", 0.01),
+        beta_max=loss_cfg.get("beta_max", 10.0),
+        matryoshka_weight=loss_cfg.get("matryoshka_weight", 0.5),
+        max_latent_len=cfg["model"]["max_latent_len"],
+        gate_warmup_steps=loss_cfg.get("gate_warmup_steps", 2000),
         lpips_net=loss_cfg.get("lpips_net", "vgg"),
         strict_lpips=loss_cfg.get("strict_lpips", True),
     ).to(device)
@@ -256,9 +262,9 @@ def train(
                 optimizer.zero_grad(set_to_none=True)
                 if use_autocast:
                     with torch.amp.autocast(device_type="cuda", dtype=autocast_dtype):
-                        metrics = loss_fn(model, x, train=True)
+                        metrics = loss_fn(model, x, train=True, step=step)
                 else:
-                    metrics = loss_fn(model, x, train=True)
+                    metrics = loss_fn(model, x, train=True, step=step)
 
                 metrics["total"].backward()
                 torch.nn.utils.clip_grad_norm_(
@@ -273,8 +279,10 @@ def train(
                     l1=metrics["l1"],
                     lpips=metrics["lpips"],
                     distortion=metrics["distortion"],
+                    distortion_matryoshka=metrics["distortion_matryoshka"],
                     avg_length=metrics["avg_length"],
-                    rate_penalty=metrics["rate_penalty"],
+                    beta=metrics["beta"],
+                    length_penalty=metrics["length_penalty"],
                     lr=torch.tensor(current_lr),
                 )
 

@@ -15,22 +15,34 @@ model:
   dinov3_num_prefix_tokens: 5  # 1 CLS + 4 register tokens
 
 loss:
-  # Rate-Distortion Lagrangian (Variant I):
-  #   L = L1 + lpips_weight * LPIPS + lam * sum_t g_t
+  # Matryoshka + Lagrangian dual-ascent beta:
+  #   L = D(x, x_hat)
+  #     + matryoshka_weight * D(x, Decode(z_tilde[:k]))     k ~ Uniform[1, 2*L_target]
+  #     + beta * (avg_length - L_target)                    beta dual-ascended
   #
-  # lam is the Shannon R-D slope — the only knob that trades reconstruction
-  # quality against code length. There is no "target length": sweep a few
-  # values of lam to pick the operating point you want.
+  # Length budget — prefer the scale-invariant knob:
+  #   target_tokens_per_patch  : tokens per visual patch on average; the
+  #                              effective L_target is this * num_patches,
+  #                              so the same value transfers across image
+  #                              resolutions / patch counts.
+  #   target_length            : absolute count; use only when you want to
+  #                              pin an exact number regardless of N. If
+  #                              both are set, target_length wins.
   #
-  # Rule of thumb (start here, then sweep):
-  #   lam = 0.01   -> long codes (~20+ tokens), sharp reconstruction
-  #   lam = 0.05   -> medium    (~8-12 tokens)
-  #   lam = 0.1    -> shorter   (~4-6 tokens)
-  #   lam = 0.3+   -> aggressive compression (~1-3 tokens), visibly blurry
-  lam: 0.05
+  # 0.041 ≈ 8 / 196 → ~24:1 patch-level compression at 224x224 (matches
+  # the historical run_20260418 setup).
+  target_tokens_per_patch: 0.041
   lpips_weight: 1.0
   lpips_net: vgg           # vgg = standard for generative training; alex is faster but weaker
   strict_lpips: true       # require real LPIPS package; false only for tests
+  beta_init: 0.0           # dual variable starts at 0 — decoder gets to learn first
+  beta_lr: 0.01            # dual ascent step
+  beta_max: 10.0
+  matryoshka_weight: 0.5   # weight on the aux prefix reconstruction term
+  gate_warmup_steps: 2000  # bypass gate so decoder learns to use z before
+                           # length pressure kicks in; without it decoder
+                           # converges on a mean-image solution and gates
+                           # collapse to zero in ~100 steps
 
 optim:
   lr: 1.0e-4

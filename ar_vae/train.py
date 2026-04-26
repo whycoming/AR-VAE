@@ -132,6 +132,44 @@ def _rotate_checkpoints(output_dir: Path, keep_last: int) -> None:
             pass
 
 
+def derive_target_length(
+    loss_cfg: dict[str, Any], num_patches: int
+) -> tuple[float, str]:
+    """Resolve target_length from scale-invariant or explicit config.
+
+    Two valid forms:
+      target_length            — absolute count, scale-dependent (legacy)
+      target_tokens_per_patch  — scale-invariant; derived value is
+                                 target_tokens_per_patch * num_patches
+
+    If both are set, target_length wins (explicit override). Returns
+    (target_length, human-readable source description) for logging.
+    """
+    has_abs = "target_length" in loss_cfg
+    has_rel = "target_tokens_per_patch" in loss_cfg
+    if has_abs:
+        target = float(loss_cfg["target_length"])
+        if has_rel:
+            implied = float(loss_cfg["target_tokens_per_patch"]) * num_patches
+            return target, (
+                f"explicit target_length={target:.4g} (overrides "
+                f"target_tokens_per_patch={loss_cfg['target_tokens_per_patch']} "
+                f"which would imply {implied:.4g})"
+            )
+        return target, f"explicit target_length={target:.4g}"
+    if has_rel:
+        rel = float(loss_cfg["target_tokens_per_patch"])
+        target = rel * num_patches
+        return target, (
+            f"derived target_length={target:.4g} = "
+            f"target_tokens_per_patch={rel} * num_patches={num_patches}"
+        )
+    raise ValueError(
+        "loss config must specify either 'target_length' (absolute) or "
+        "'target_tokens_per_patch' (scale-invariant)."
+    )
+
+
 def validate_loss_config(
     loss_cfg: dict[str, Any],
     *,
@@ -186,8 +224,12 @@ def train(
     loss_cfg = cfg["loss"]
     for warning in validate_loss_config(loss_cfg, allow_no_lpips=allow_no_lpips):
         logger.warning(warning)
+    target_length, target_source = derive_target_length(
+        loss_cfg, num_patches=cfg["model"]["num_patches"]
+    )
+    logger.info(f"Length budget: {target_source}")
     loss_fn = ARVAELoss(
-        target_length=loss_cfg["target_length"],
+        target_length=target_length,
         lpips_weight=loss_cfg["lpips_weight"],
         beta_init=loss_cfg.get("beta_init", 0.0),
         beta_lr=loss_cfg.get("beta_lr", 0.01),

@@ -54,19 +54,21 @@ logs/
 *.ckpt
 *.safetensors
 *.bin
-models/
+# anchored to repo root so this does NOT shadow the ``ar_vae/models/`` package
+/models/
 
 # TensorBoard event files
 events.out.tfevents.*
 
-# Datasets — must never be committed
-data/
-datasets/
+# Datasets — must never be committed.
+# anchored to repo root so this does NOT shadow the ``ar_vae/data/`` package
+/data/
+/datasets/
 *.tar
 *.tar.gz
 *.zip
-ImageNet*/
-imagenet*/
+/ImageNet*/
+/imagenet*/
 
 # Generated eval plots
 *.png

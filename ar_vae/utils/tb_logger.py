@@ -2,8 +2,9 @@
 
 Tracks every metric the project's diagnostics rely on:
 
-  - scalars: total / l1 / lpips / distortion / avg_length / rate_penalty /
-    lam / lr / gate_std / gate_mean
+  - scalars: every 0-d tensor in the ``ARVAELoss`` output (total, l1, lpips,
+    distortion[_matryoshka], avg_length, length_dev, length_penalty, beta,
+    matryoshka_k, target_length, in_warmup, ...) plus lr, gate_std, gate_mean
   - histogram: per-position gate value distribution (the "gate_distribution"
     bar chart from CLAUDE.md's diagnostics list)
   - images: a small grid of (target, reconstruction) pairs at a fixed sample
@@ -91,19 +92,19 @@ class TensorBoardLogger:
         ``loss_metrics`` is the dict returned by ``ARVAELoss.forward``.
         ``model_out`` is the dict returned by ``ARVAE.forward`` — if given,
         gate statistics and the gate histogram are logged too.
+
+        Every 0-d tensor in ``loss_metrics`` is logged as a scalar under
+        ``{prefix}{key}``. The dynamic loop replaced an earlier hand-written
+        whitelist that silently dropped metrics whenever ``ARVAELoss``
+        renamed its outputs (most recently the rename of ``rate_penalty``/
+        ``lam`` to ``length_penalty``/``beta``).
         """
-        scalar_keys = (
-            "total",
-            "l1",
-            "lpips",
-            "distortion",
-            "avg_length",
-            "rate_penalty",
-            "lam",
-        )
-        for k in scalar_keys:
-            if k in loss_metrics:
-                self.log_scalar(f"{prefix}{k}", loss_metrics[k], step)
+        for k, v in loss_metrics.items():
+            if not isinstance(v, torch.Tensor):
+                continue  # nested dict (model_out), python primitives, etc.
+            if v.dim() != 0:
+                continue  # tensors with shape — not a scalar metric
+            self.log_scalar(f"{prefix}{k}", v, step)
 
         if lr is not None:
             self.log_scalar(f"{prefix}lr", lr, step)

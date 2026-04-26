@@ -1,4 +1,17 @@
-"""Rate-Distortion Lagrangian loss tests (Variant I)."""
+"""ARVAELoss tests: Matryoshka prefix reconstruction + Lagrangian dual-ascent beta.
+
+The loss is
+
+    L = D(x, x_hat)
+      + matryoshka_weight * D(x, Decode(z_tilde[:k]))      k ~ Uniform[1, k_max)
+      + beta * (avg_length - target_length)                beta dual-ascended
+
+with a gate warm-up phase (controlled by ``gate_warmup_steps``) that bypasses
+the gate, freezes beta and zeros the length penalty so the decoder learns to
+depend on z before length pressure kicks in.
+
+These tests run with lpips_weight=0 so the perceptual model isn't required.
+"""
 from __future__ import annotations
 
 import torch
@@ -22,103 +35,176 @@ def _tiny_model() -> ARVAE:
     return ARVAE(cfg)
 
 
+def _tiny_loss(**overrides) -> ARVAELoss:
+    """ARVAELoss with sane test defaults: warm-up off, LPIPS off."""
+    defaults: dict = dict(
+        target_length=4.0,
+        lpips_weight=0.0,
+        beta_init=0.0,
+        beta_lr=0.01,
+        beta_max=10.0,
+        matryoshka_weight=0.5,
+        max_latent_len=8,
+        gate_warmup_steps=0,
+        strict_lpips=False,
+    )
+    defaults.update(overrides)
+    return ARVAELoss(**defaults)
+
+
 def test_loss_forward_backward() -> None:
     torch.manual_seed(0)
     model = _tiny_model().train()
-    loss_fn = ARVAELoss(lam=0.1, strict_lpips=False)
+    loss_fn = _tiny_loss()
     x = torch.randn(2, 3, 224, 224)
-    metrics = loss_fn(model, x, train=True)
+    metrics = loss_fn(model, x, train=True, step=10)
     assert torch.isfinite(metrics["total"]).all()
     metrics["total"].backward()
 
 
-def test_total_is_non_negative() -> None:
-    """The Rate-Distortion Lagrangian is lower-bounded by 0.
-
-    D >= 0, rate = lam * sum g_t with lam, g_t >= 0 => total >= 0.
-    This is the protective floor the old diversity-augmented loss lacked.
-    """
+def test_distortion_terms_non_negative() -> None:
+    """L1 + lambda*LPIPS is by construction >= 0 — both main and matryoshka."""
     torch.manual_seed(0)
     model = _tiny_model().eval()
-    loss_fn = ARVAELoss(lam=0.5, strict_lpips=False)
+    loss_fn = _tiny_loss()
     for seed in range(5):
         torch.manual_seed(seed)
         x = torch.randn(4, 3, 224, 224)
-        metrics = loss_fn(model, x, train=False)
-        assert metrics["total"].item() >= 0.0, f"total went negative: {metrics['total'].item()}"
+        metrics = loss_fn(model, x, train=False, step=10)
+        assert metrics["distortion"].item() >= 0.0
+        assert metrics["distortion_matryoshka"].item() >= 0.0
 
 
-def test_larger_lambda_increases_rate_penalty() -> None:
-    """Rate-penalty contribution scales linearly in lam for fixed gates."""
+def test_matryoshka_zero_and_beta_zero_recovers_distortion() -> None:
+    """matryoshka_weight=0 + beta=0 + warm-up off => total == distortion."""
     torch.manual_seed(0)
     model = _tiny_model().eval()
+    loss_fn = _tiny_loss(matryoshka_weight=0.0, beta_init=0.0)
     x = torch.randn(2, 3, 224, 224)
+    metrics = loss_fn(model, x, train=False, step=10)
+    assert torch.allclose(metrics["total"], metrics["distortion"])
+    assert metrics["length_penalty"].item() == 0.0
 
-    loss_small = ARVAELoss(lam=0.01, strict_lpips=False)
-    loss_large = ARVAELoss(lam=1.0, strict_lpips=False)
 
-    m_small = loss_small(model, x, train=False)
-    m_large = loss_large(model, x, train=False)
-
-    # Same model + same x => same gates => same avg_length => rate scales in lam.
-    assert m_large["rate_penalty"].item() > m_small["rate_penalty"].item()
-    ratio = m_large["rate_penalty"].item() / max(m_small["rate_penalty"].item(), 1e-12)
-    assert 80.0 <= ratio <= 120.0, (
-        f"rate_penalty should scale ~100x with lam (0.01 -> 1.0); got ratio={ratio}"
+def test_beta_grows_when_avg_length_exceeds_target() -> None:
+    """Dual ascent: avg_length > target => beta increases."""
+    torch.manual_seed(0)
+    model = _tiny_model().train()
+    # Tiny target_length: untrained gates start near 0.88 each (init_bias=2.0)
+    # so avg_length on 8 latents is well above 0.5.
+    loss_fn = _tiny_loss(target_length=0.5, beta_init=0.0, beta_lr=0.5)
+    x = torch.randn(2, 3, 224, 224)
+    initial_beta = loss_fn.beta.item()
+    for step in range(5):
+        loss_fn(model, x, train=True, step=step)
+    assert loss_fn.beta.item() > initial_beta, (
+        f"beta did not grow under positive length_dev: "
+        f"{initial_beta} -> {loss_fn.beta.item()}"
     )
 
 
-def test_rate_term_contributes_gate_gradient() -> None:
-    """Turning lam on should measurably change the gate parameter gradient.
+def test_beta_clamped_to_non_negative() -> None:
+    """Dual variable for an inequality constraint must stay >= 0.
 
-    With lam=0 the gate still gets gradient through distortion (x_hat depends
-    on gated z). With lam>0 the rate term adds an independent pressure that
-    is proportional to lam. So grad(lam=large) != grad(lam=0) is the crisp
-    signal that the rate term is actually wired in.
+    Set target_length far above any achievable avg_length so length_dev is
+    always negative and the unclipped update would push beta below zero.
     """
     torch.manual_seed(0)
+    model = _tiny_model().eval()
+    loss_fn = _tiny_loss(target_length=100.0, beta_init=0.0, beta_lr=1.0)
     x = torch.randn(2, 3, 224, 224)
-
-    def grad_with_lam(lam: float) -> torch.Tensor:
-        torch.manual_seed(0)
-        model = _tiny_model().train()
-        loss_fn = ARVAELoss(lam=lam, lpips_weight=0.0, strict_lpips=False)
-        model.zero_grad(set_to_none=True)
-        metrics = loss_fn(model, x, train=True)
-        metrics["total"].backward()
-        g = model.gate.proj.weight.grad
-        assert g is not None
-        return g.detach().clone()
-
-    g_zero = grad_with_lam(0.0)
-    g_pos = grad_with_lam(1.0)
-    # The rate term must change the gate gradient — if it didn't, lam would
-    # be wired into a dangling graph.
-    assert not torch.allclose(g_zero, g_pos, atol=1e-8)
-    # And the difference should point in the direction of "close the gate":
-    # increasing lam pushes gate.proj output DOWN, which means the gradient
-    # on the gate weights shifts. We just confirm a non-trivial delta.
-    assert (g_pos - g_zero).abs().sum().item() > 1e-6
+    for step in range(5):
+        loss_fn(model, x, train=True, step=step)
+    assert loss_fn.beta.item() >= 0.0
 
 
-def test_per_sample_rate_gradient_is_independent() -> None:
-    """Each sample's gate gradient depends on its OWN effective_length.
+def test_beta_clamped_to_max() -> None:
+    """Dual variable is capped at beta_max."""
+    torch.manual_seed(0)
+    model = _tiny_model().eval()
+    loss_fn = _tiny_loss(
+        target_length=0.0, beta_init=0.0, beta_lr=10.0, beta_max=2.0
+    )
+    x = torch.randn(2, 3, 224, 224)
+    for step in range(20):
+        loss_fn(model, x, train=True, step=step)
+    assert loss_fn.beta.item() <= 2.0 + 1e-6
 
-    The old batch-mean Lagrangian gave every sample an identical rate
-    gradient (beta / B), collapsing cross-sample diversity. In the R-D
-    formulation, d(lam * mean(L_i)) / dL_i = lam / B -- still uniform
-    *on L_i as a scalar* -- but the chain rule through gate_i(x_i) makes
-    the actual parameter gradient reflect each sample's own image: complex
-    x_i pushes more gates up, simple x_i less. We check that two very
-    different inputs produce per-sample effective_length values that can
-    differ in gradient-signal magnitude.
+
+def test_beta_does_not_update_in_eval() -> None:
+    """train=False must not mutate the dual variable buffer."""
+    torch.manual_seed(0)
+    model = _tiny_model().eval()
+    loss_fn = _tiny_loss(target_length=0.0, beta_init=0.0, beta_lr=1.0)
+    x = torch.randn(2, 3, 224, 224)
+    initial_beta = loss_fn.beta.item()
+    for step in range(5):
+        loss_fn(model, x, train=False, step=step)
+    assert loss_fn.beta.item() == initial_beta
+
+
+def test_warmup_freezes_beta_and_zeros_penalty() -> None:
+    """During warm-up, length_penalty == 0 and beta is frozen — even with train=True."""
+    torch.manual_seed(0)
+    model = _tiny_model().train()
+    loss_fn = _tiny_loss(
+        target_length=0.0, beta_init=0.5, beta_lr=1.0, gate_warmup_steps=5
+    )
+    x = torch.randn(2, 3, 224, 224)
+    initial_beta = loss_fn.beta.item()
+
+    for step in range(5):  # all in warm-up
+        metrics = loss_fn(model, x, train=True, step=step)
+        assert metrics["length_penalty"].item() == 0.0, (
+            f"length_penalty must be zero during warm-up, got "
+            f"{metrics['length_penalty'].item()} at step {step}"
+        )
+        assert metrics["in_warmup"].item() == 1.0
+    assert loss_fn.beta.item() == initial_beta, "beta must be frozen during warm-up"
+
+    # Step out of warm-up — penalty engages and beta becomes mutable.
+    metrics = loss_fn(model, x, train=True, step=10)
+    assert metrics["in_warmup"].item() == 0.0
+    assert metrics["length_penalty"].item() != 0.0
+
+
+def test_warmup_uses_raw_z_main_path() -> None:
+    """During warm-up the decoder receives raw z (gate is bypassed)."""
+    torch.manual_seed(0)
+    model = _tiny_model().eval()
+    loss_fn = _tiny_loss(gate_warmup_steps=10)
+    x = torch.randn(2, 3, 224, 224)
+    metrics = loss_fn(model, x, train=False, step=0)  # in warm-up
+    out = metrics["model_out"]
+    expected = model.decoder(out["z"])
+    assert torch.allclose(out["x_hat"], expected, atol=1e-6), (
+        "during warm-up, x_hat must equal decoder(raw z), but it differs"
+    )
+
+
+def test_post_warmup_uses_gated_z() -> None:
+    """After warm-up the decoder uses z * gates."""
+    torch.manual_seed(0)
+    model = _tiny_model().eval()
+    loss_fn = _tiny_loss(gate_warmup_steps=0)
+    x = torch.randn(2, 3, 224, 224)
+    metrics = loss_fn(model, x, train=False, step=10)
+    out = metrics["model_out"]
+    expected = model.decoder(out["z_tilde"])
+    assert torch.allclose(out["x_hat"], expected, atol=1e-6)
+
+
+def test_per_sample_effective_length() -> None:
+    """Different inputs produce different per-sample effective_length.
+
+    Without input-dependent gate values the auto-adaptive length premise of the
+    architecture is dead. We assert a weak property: two clearly different
+    images yield distinguishable batch-mean lengths.
     """
     torch.manual_seed(0)
     model = _tiny_model().train()
-    loss_fn = ARVAELoss(lam=0.1, lpips_weight=0.0, strict_lpips=False)
-
-    x_easy = torch.zeros(2, 3, 224, 224)                      # trivial image
-    x_hard = torch.randn(2, 3, 224, 224) * 3.0                # high-variance noise
+    x_easy = torch.zeros(2, 3, 224, 224)
+    x_hard = torch.randn(2, 3, 224, 224) * 3.0
 
     out_easy = model(x_easy)
     out_hard = model(x_hard)
@@ -126,39 +212,35 @@ def test_per_sample_rate_gradient_is_independent() -> None:
     len_easy = out_easy["effective_length"].mean().item()
     len_hard = out_hard["effective_length"].mean().item()
 
-    # The test asserts the weaker but reliable property that per-sample
-    # forward produces input-dependent lengths; a structurally stronger
-    # "hard > easy" expectation isn't guaranteed with an untrained model.
     assert abs(len_easy - len_hard) > 1e-4, (
         f"effective_length is input-independent (easy={len_easy}, hard={len_hard}); "
-        "the model/encoder is not responding to the input at all"
+        "the model is not responding to the input at all"
     )
 
-    # And the full loss still backprops cleanly.
-    x = torch.cat([x_easy, x_hard], dim=0)
-    metrics = loss_fn(model, x, train=True)
-    metrics["total"].backward()
-    assert model.gate.proj.weight.grad is not None
 
-
-def test_train_flag_is_a_noop() -> None:
-    """No dual variable => train=True vs train=False must give identical losses."""
+def test_metrics_dict_keys() -> None:
+    """The metrics contract: every key the trainer/logger relies on is present."""
     torch.manual_seed(0)
     model = _tiny_model().eval()
-    loss_fn = ARVAELoss(lam=0.1, strict_lpips=False)
+    loss_fn = _tiny_loss()
     x = torch.randn(2, 3, 224, 224)
-    m_train = loss_fn(model, x, train=True)
-    m_eval = loss_fn(model, x, train=False)
-    assert torch.allclose(m_train["total"], m_eval["total"])
-    assert torch.allclose(m_train["avg_length"], m_eval["avg_length"])
-
-
-def test_zero_lambda_recovers_pure_reconstruction() -> None:
-    """lam=0 => total == distortion (rate term vanishes)."""
-    torch.manual_seed(0)
-    model = _tiny_model().eval()
-    loss_fn = ARVAELoss(lam=0.0, strict_lpips=False)
-    x = torch.randn(2, 3, 224, 224)
-    metrics = loss_fn(model, x, train=False)
-    assert torch.allclose(metrics["total"], metrics["distortion"])
-    assert metrics["rate_penalty"].item() == 0.0
+    m = loss_fn(model, x, train=False, step=10)
+    expected_keys = {
+        "total",
+        "distortion",
+        "distortion_matryoshka",
+        "l1",
+        "lpips",
+        "l1_matryoshka",
+        "lpips_matryoshka",
+        "avg_length",
+        "length_dev",
+        "length_penalty",
+        "beta",
+        "matryoshka_k",
+        "target_length",
+        "in_warmup",
+        "model_out",
+    }
+    missing = expected_keys - set(m.keys())
+    assert not missing, f"metrics dict missing keys: {missing}"

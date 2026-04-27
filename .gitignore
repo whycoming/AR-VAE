@@ -42,10 +42,11 @@ Thumbs.db
 .claude/
 
 # ---- AR-VAE runtime artefacts (large / user-specific) ----------------------
-# Training / eval outputs
-outputs/
-runs/
-logs/
+# Training / eval outputs (anchored to repo root so they don't shadow
+# nested doc directories like ``docs/runs/``)
+/outputs/
+/runs/
+/logs/
 *.log
 
 # Checkpoints and weights
